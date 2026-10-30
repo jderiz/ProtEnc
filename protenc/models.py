@@ -1110,7 +1110,11 @@ class ProteinMPNNEmbeddingModel(BaseProteinEmbeddingModel):
     requires_same_length_batch = True
 
     def __init__(
-        self, model_name: str, ca_only: bool = False, use_structure: bool = True
+        self,
+        model_name: str,
+        ca_only: bool = False,
+        use_structure: bool = True,
+        repr_layer: int | None = None,
     ):
         super().__init__()
         print(f"Initializing ProteinMPNN embedding model with model name: {model_name}")
@@ -1126,6 +1130,10 @@ class ProteinMPNNEmbeddingModel(BaseProteinEmbeddingModel):
         self.model = ProteinMPNN.from_pretrained(model_name, ca_only=ca_only)
         self.model.eval()
         self.ca_only = ca_only
+
+        num_layers = mpnn_num_layers(self.model)
+        self.repr_layer = resolve_repr_layer(repr_layer, num_layers)
+        validate_repr_layer(self.repr_layer, num_layers, model_name=model_name)
         self._set_core(_mpnn_core)
 
     def prepare_sequences(
@@ -1216,13 +1224,23 @@ class ProteinMPNNEmbeddingModel(BaseProteinEmbeddingModel):
             input: Dictionary containing featurized inputs from prepare_sequences
 
         Yields:
-            Embeddings for each sequence (per-residue)
+            Embeddings for each sequence (per-residue), taken at ``repr_layer``
         """
         core_inputs = {k: input[k] for k in _MPNN_CORE_KEYS}
-        h_V = self._run_core(core_inputs, (0,))
+        h_V = self._run_core(core_inputs, (self.repr_layer,))
         # ``keep`` stays out of the core: it is not a batch-first tensor to scatter.
         for i, keep in enumerate(input["keep"]):
             yield h_V[i, 0][keep.to(h_V.device)].cpu()
+
+    @torch.no_grad()
+    def forward_multi(self, input, repr_layers: list[int]):
+        core_inputs = {k: input[k] for k in _MPNN_CORE_KEYS}
+        h_V = self._run_core(core_inputs, repr_layers)
+
+        for i, keep in enumerate(input["keep"]):
+            rows = keep.to(h_V.device)
+            for j, layer in enumerate(repr_layers):
+                yield i, layer, h_V[i, j][rows].cpu()
 
 
 _MPNN_CORE_KEYS = ("X", "S", "mask", "residue_idx", "chain_encoding_all")
@@ -1294,7 +1312,12 @@ def _mpnn_threaded(pdb_dict: dict, layout: dict, seq: str) -> dict:
 
 
 def _mpnn_encode(backbone: nn.Module, inputs: dict):
-    """Structure-only encoder, as in ``ProteinMPNN.forward``: nodes start at zero."""
+    """Structure-only encoder, as in ``ProteinMPNN.forward``: nodes start at zero.
+
+    Returns the node state after each encoder layer, the final edge state and the
+    neighbour index. The decoder starts from the last node state and reuses the final
+    edges, which it never updates, so only the node states are worth keeping per layer.
+    """
     mask = inputs["mask"]
     E, E_idx = backbone.features(
         inputs["X"], mask, inputs["residue_idx"], inputs["chain_encoding_all"]
@@ -1304,13 +1327,15 @@ def _mpnn_encode(backbone: nn.Module, inputs: dict):
 
     mask_attend = gather_nodes(mask.unsqueeze(-1), E_idx).squeeze(-1)
     mask_attend = mask.unsqueeze(-1) * mask_attend
+    states = []
     for layer in backbone.encoder_layers:
         h_V, h_E = layer(h_V, h_E, E_idx, mask, mask_attend)
-    return h_V, h_E, E_idx
+        states.append(h_V)
+    return states, h_E, E_idx
 
 
 def _mpnn_decode(backbone, inputs, h_V_enc, h_E, E_idx, visible):
-    """Decoder node states with the sequence teacher-forced.
+    """Decoder node states with the sequence teacher-forced, one per decoder layer.
 
     ``visible[b, q, p]`` is 1 where position ``p`` is decoded before position ``q``,
     i.e. where ``q`` may see the identity of ``p`` (``order_mask_backward`` upstream).
@@ -1328,30 +1353,57 @@ def _mpnn_decode(backbone, inputs, h_V_enc, h_E, E_idx, visible):
     h_EXV_encoder_fw = mask_fw * h_EXV_encoder
 
     h_V = h_V_enc
+    states = []
     for layer in backbone.decoder_layers:
         h_ESV = cat_neighbors_nodes(h_V, h_ES, E_idx)
         h_ESV = mask_bw * h_ESV + h_EXV_encoder_fw
         h_V = layer(h_V, h_ESV, mask)
-    return h_V
+        states.append(h_V)
+    return states
+
+
+def mpnn_num_layers(backbone: nn.Module) -> int:
+    """Number of tappable states: the encoder layers followed by the decoder layers."""
+    return len(backbone.encoder_layers) + len(backbone.decoder_layers)
 
 
 def _mpnn_core(backbone: nn.Module, inputs: dict, layers: tuple[int, ...]):
-    """ProteinMPNN decoder state before ``W_out``, ``[B, 1, L, D]``, sequence unmasked.
+    """ProteinMPNN node states before ``W_out``, ``[B, len(layers), L, D]``.
 
-    The encoder sees the backbone only; the sequence enters through the decoder, which
-    gets every residue identity, the position's own included (a residue is its own
-    nearest neighbor). One pass per batch, like the other embedders. ``layers`` is
-    ignored (single output).
+    The tappable stack is the encoder layers followed by the decoder layers, numbered
+    from 1: with the released 3+3 checkpoints, 1-3 are encoder states and 4-6 decoder
+    states, so the default (the last) is the state ``W_out`` reads.
 
-    Training never showed the decoder this input: each pair of positions saw one
-    another in at most one direction, and no position saw itself. On hYAP65 the states
-    still track the leave-one-out ones (per-position cosine 0.994) and do not copy the
-    identity (``W_out`` recovers 26% of residues).
+    The two halves hold different things. Nodes start at zero and all the geometry is
+    on the edges, so an encoder state is a purely structural summary, the same for
+    every sequence threaded on a backbone; a decoder state is that summary after the
+    sequence has been mixed in. Asking for one of each (``repr_layers=[3, 6]``) hands a
+    downstream probe both channels separated instead of leaving it to disentangle them.
+
+    Concatenating two taps needs a rescale. Every state leaves a ``LayerNorm``, but the
+    gain is learned per layer, so states come out on scales that differ by a factor and
+    the last decoder layer's is the smallest. Standardize per channel before
+    concatenating, or a scale-sensitive probe reads mostly the layer with the larger
+    gain.
+
+    The sequence is unmasked: the decoder gets every residue identity, the position's
+    own included (a residue is its own nearest neighbour). That keeps the pass
+    order-free and deterministic, which is what a representation wants and a likelihood
+    does not; ``ProteinMPNN.conditional_probs`` is the leave-one-out regime.
     """
-    h_V_enc, h_E, E_idx = _mpnn_encode(backbone, inputs)
-    B, L = inputs["S"].shape
-    visible = torch.ones(B, L, L, device=h_V_enc.device)
-    return _mpnn_decode(backbone, inputs, h_V_enc, h_E, E_idx, visible).unsqueeze(1)
+    n_enc = len(backbone.encoder_layers)
+    enc_states, h_E, E_idx = _mpnn_encode(backbone, inputs)
+
+    if max(layers) > n_enc:
+        B, L = inputs["S"].shape
+        visible = torch.ones(B, L, L, device=enc_states[-1].device)
+        dec_states = _mpnn_decode(backbone, inputs, enc_states[-1], h_E, E_idx, visible)
+    else:
+        # Every requested state is upstream of the sequence, so skip the decoder.
+        dec_states = []
+
+    states = enc_states + dec_states
+    return torch.stack([states[layer - 1] for layer in layers], dim=1)
 
 
 @dataclass
@@ -1543,7 +1595,8 @@ model_descriptions = [
         name="mpnn",
         family="ProteinMPNN",
         embed_dim=128,
-        supports_repr_layer=False,
+        # 3 encoder layers then 3 decoder layers; see ``_mpnn_core``.
+        num_layers=6,
         model_cls=ProteinMPNNEmbeddingModel,
         model_kwargs=dict(model_name="v_48_020.pt", ca_only=True),
     ),

@@ -11,7 +11,7 @@ L = 12
 ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
 
 
-def _build(monkeypatch):
+def _build(monkeypatch, repr_layer=None):
     torch.manual_seed(0)
     net = ProteinMPNN(
         num_letters=21,
@@ -24,7 +24,7 @@ def _build(monkeypatch):
     monkeypatch.setattr(
         ProteinMPNN, "from_pretrained", classmethod(lambda cls, *a, **k: net)
     )
-    return ProteinMPNNEmbeddingModel("v_48_020.pt"), net
+    return ProteinMPNNEmbeddingModel("v_48_020.pt", repr_layer=repr_layer), net
 
 
 def _embed(model, sequences, pdb):
@@ -51,7 +51,7 @@ class TestMpnnEmbedding:
         feats = []
         for seq in sequences:
             batch = model.prepare_sequences([seq], pdb)
-            feats.append(_mpnn_encode(net, batch)[0])
+            feats.append(_mpnn_encode(net, batch)[0][-1])
         assert torch.equal(feats[0], feats[1])
 
     def test_embedding_depends_on_the_sequence(self, monkeypatch, pdb, sequences):
@@ -71,6 +71,67 @@ class TestMpnnEmbedding:
         together = _embed(model, list(sequences), pdb)
         alone = torch.cat([_embed(model, [seq], pdb) for seq in sequences])
         assert torch.allclose(together, alone, atol=1e-5)
+
+
+class TestMpnnLayerTaps:
+    """The tappable stack: 3 encoder states then 3 decoder states, numbered from 1."""
+
+    def test_default_layer_is_the_last_decoder_state(self, monkeypatch, pdb, sequences):
+        default, _ = _build(monkeypatch)
+        assert default.repr_layer == 6
+        last, _ = _build(monkeypatch, repr_layer=6)
+        assert torch.equal(
+            _embed(default, list(sequences), pdb), _embed(last, list(sequences), pdb)
+        )
+
+    @pytest.mark.parametrize("layer", [1, 2, 3])
+    def test_encoder_states_ignore_the_sequence(
+        self, monkeypatch, pdb, sequences, layer
+    ):
+        model, _ = _build(monkeypatch, repr_layer=layer)
+        emb = _embed(model, list(sequences), pdb)
+        assert emb.shape == (2, L, 128)
+        assert torch.equal(emb[0], emb[1])
+
+    @pytest.mark.parametrize("layer", [4, 5, 6])
+    def test_decoder_states_depend_on_the_sequence(
+        self, monkeypatch, pdb, sequences, layer
+    ):
+        model, _ = _build(monkeypatch, repr_layer=layer)
+        emb = _embed(model, list(sequences), pdb)
+        assert emb.shape == (2, L, 128)
+        assert not torch.allclose(emb[0], emb[1])
+
+    def test_forward_multi_matches_the_single_layer_path(
+        self, monkeypatch, pdb, sequences
+    ):
+        layers = [3, 5, 6]
+        model, _ = _build(monkeypatch)
+        batch = model.prepare_sequences(list(sequences), pdb)
+        multi = {
+            (i, layer): emb for i, layer, emb in model.forward_multi(batch, layers)
+        }
+
+        assert sorted(multi) == [(i, layer) for i in range(2) for layer in layers]
+        for layer in layers:
+            single, _ = _build(monkeypatch, repr_layer=layer)
+            expected = _embed(single, list(sequences), pdb)
+            for i in range(2):
+                assert torch.equal(multi[(i, layer)], expected[i])
+
+    def test_encoder_only_request_skips_the_decoder(self, monkeypatch, pdb, sequences):
+        """Nothing downstream of ``W_s`` runs when every tap is an encoder state."""
+        model, net = _build(monkeypatch, repr_layer=3)
+        calls = []
+        for layer in net.decoder_layers:
+            layer.register_forward_hook(lambda *_: calls.append(1))
+
+        _embed(model, list(sequences), pdb)
+        assert calls == []
+
+    def test_layer_out_of_range_is_rejected(self, monkeypatch):
+        with pytest.raises(ValueError):
+            _build(monkeypatch, repr_layer=7)
 
 
 def _seq(n, shift=0):
