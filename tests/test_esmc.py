@@ -82,12 +82,14 @@ def test_esmc_repr_layer_forward(alias):
 
 
 def test_esmc_core_applies_final_norm(monkeypatch):
-    """The last ESMC layer goes through the backbone's final LayerNorm.
+    """EVERY ESMC tap goes through the backbone's final LayerNorm.
 
     Without it the core returns the unnormalized residual stream, which is a
     different representation (orders of magnitude larger) and, per the ESMC
-    loader's own warning, kernel-dependent. Intermediate layers stay raw, which
-    matches the ESM3 path.
+    loader's own warning, kernel-dependent. ``esm``'s ``TransformerStack`` leaves
+    every entry of ``hidden_states`` raw, the last block included, so the norm
+    applies to intermediate taps too; the last tap's value is unchanged by that,
+    because it was already normalized here.
     """
     from protenc import models
 
@@ -108,7 +110,11 @@ def test_esmc_core_applies_final_norm(monkeypatch):
     assert normed[:, 0].abs().max() < raw[:, 0].abs().max()
 
     intermediate = models._esmc_core(backbone, {}, (1,), use_norm_layer=True)
-    assert torch.allclose(intermediate[:, 0], hidden[1])
+    assert torch.allclose(
+        intermediate[:, 0], backbone.transformer.norm(hidden[1]), atol=1e-5
+    )
+    intermediate_raw = models._esmc_core(backbone, {}, (1,), use_norm_layer=False)
+    assert torch.allclose(intermediate_raw[:, 0], hidden[1])
 
 
 def test_esmc_model_defaults_to_norm_layer():

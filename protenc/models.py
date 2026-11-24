@@ -154,11 +154,88 @@ def _esm3_hidden_at_layer(hidden_states: tuple, repr_layer: int) -> torch.Tensor
     return hidden_states[repr_layer - 1]
 
 
-def _hf_core(backbone: nn.Module, inputs: dict, layers: tuple[int, ...]):
+def _hf_final_norm(backbone: nn.Module) -> nn.Module | None:
+    """The norm a HuggingFace stack applies to its last hidden state, or ``None``.
+
+    Pre-LN stacks keep one final normalization after the last block, under a
+    family-specific name: ``emb_layer_norm_after`` on ``EsmEncoder`` (ESM2, SaProt)
+    and ``final_layer_norm`` on ``T5Stack`` (ProtT5). Post-LN stacks such as BERT
+    (ProtBERT) have none at all: every block already ends in its own ``LayerNorm``,
+    the head reads the last block output directly, and there is nothing to apply.
+    Verified by module inspection on the installed transformers 4.57.6.
+    """
+    encoder = getattr(backbone, "encoder", backbone)
+    for attr in ("emb_layer_norm_after", "final_layer_norm"):
+        norm = getattr(encoder, attr, None)
+        if isinstance(norm, nn.Module) and not isinstance(norm, nn.Identity):
+            return norm
+    return None
+
+
+def _hf_core(
+    backbone: nn.Module,
+    inputs: dict,
+    layers: tuple[int, ...],
+    use_norm_layer: bool = True,
+):
+    """HuggingFace taps with the stack's own final normalization applied per layer.
+
+    A HF pre-LN stack returns ``(embeddings, block_1 ... block_{N-1}, LN(block_N))``:
+    every intermediate entry is the RAW residual stream, and only the last one is
+    normalized. (In transformers 4.57.6 ``T5Stack`` appends ``final_layer_norm``'s
+    output explicitly, while ``EsmEncoder`` goes through the ``_can_record_outputs``
+    hook path, whose ``tie_last_hidden_states`` default overwrites
+    ``hidden_states[-1]`` with ``last_hidden_state``; both end up with the norm
+    applied to the last entry only, checked numerically on ``esm2_t6_8M_UR50D`` and
+    ``SaProt_35M_AF2``: ``max|hidden_states[-1] - last_hidden_state| == 0``.)
+
+    Tapping the raw intermediate entries directly is not comparable across depth,
+    because the residual stream's scale grows steeply with depth (measured
+    per-dimension std, first tap to last block: ProtT5-XL-U50 2.5 to 106, SaProt-35M
+    1.6 to 5.6, ESM2-8M 0.53 to 1.75), which dominates a distance-based downstream
+    head.
+
+    With ``use_norm_layer`` the stack's own final norm is applied to each
+    intermediate tap, putting every layer on the scale the model itself emits.
+    Index ``num_layers`` is skipped deliberately: HF has already normalized it, and
+    normalizing twice would change the final-layer embedding and silently invalidate
+    every cache written under the legacy no-suffix key.
+
+    Post-LN stacks (ProtBERT) have no such module, so there is nothing to apply and
+    nothing to correct for: their taps come out of a per-block ``LayerNorm`` already
+    (measured std 0.23 at layer 1 to 0.16 at layer 30) and are returned unchanged.
+    """
     hidden_states = backbone(**inputs, output_hidden_states=True).hidden_states
-    return torch.stack(
-        [_hf_hidden_at_layer(hidden_states, layer) for layer in layers], dim=1
-    )
+    norm = _hf_final_norm(backbone) if use_norm_layer else None
+    if norm is None:
+        return torch.stack(
+            [_hf_hidden_at_layer(hidden_states, layer) for layer in layers], dim=1
+        )
+
+    num_layers = len(hidden_states) - 1  # index 0 is the embedding layer
+    norm_dtype = next(norm.parameters()).dtype
+    selected = []
+    for layer in layers:
+        h = _hf_hidden_at_layer(hidden_states, layer)
+        if layer != num_layers:
+            h = norm(h.to(norm_dtype))
+        selected.append(h.float())
+    return torch.stack(selected, dim=1)
+
+
+def _prottrans_core(
+    backbone: nn.Module,
+    inputs: dict,
+    layers: tuple[int, ...],
+    use_norm_layer: bool = True,
+):
+    """ProtT5 taps; kept as a name for the T5 path, now served by ``_hf_core``.
+
+    ``_hf_core`` resolves ``encoder.final_layer_norm`` itself, so the two are the
+    same computation; this wrapper only keeps the call site and the tests that
+    reference it working.
+    """
+    return _hf_core(backbone, inputs, layers, use_norm_layer=use_norm_layer)
 
 
 def _esmc_core(
@@ -167,16 +244,28 @@ def _esmc_core(
     layers: tuple[int, ...],
     use_norm_layer: bool = True,
 ):
+    """ESMC taps with ``transformer.norm`` applied to every requested layer.
+
+    Unlike the HuggingFace stacks, ``esm``'s ``TransformerStack`` normalizes nothing
+    it puts in ``hidden_states``: it returns ``(self.norm(x), x, hidden_states, ...)``,
+    so every entry including the last block is the RAW residual stream, whose scale
+    grows steeply with depth (measured per-dimension std on ESMC-300M: 1.22 at layer
+    1 to 132 at layer 30 raw).
+
+    ``use_norm_layer`` therefore applies ``norm`` to every tap, not just the last.
+    The last tap is unaffected by that widening: it was already normalized here, and
+    ``norm(hidden_states[-1])`` is exactly the ``embeddings`` the model's own forward
+    returns (verified on ESMC-300M, max abs diff 0.0), so the legacy no-suffix cache
+    keeps its value.
+    """
     hidden_states = esmc_hidden_states(backbone, inputs)  # [n_layers + 1, B, L, D]
     if use_norm_layer:
-        # Index 0 is the embedding layer, so the last block is index n_layers.
-        num_layers = hidden_states.shape[0] - 1
         norm = backbone.transformer.norm
+        norm_dtype = next(norm.parameters()).dtype
         selected = []
         for layer in layers:
             embeddings = esmc_select_hidden_layer(hidden_states, layer)
-            if layer == num_layers:
-                embeddings = norm(embeddings.to(next(norm.parameters()).dtype))
+            embeddings = norm(embeddings.to(norm_dtype))
             selected.append(embeddings.float())
         return torch.stack(selected, dim=1)
     return torch.stack(
@@ -184,9 +273,47 @@ def _esmc_core(
     )
 
 
-def _carp_core(backbone: nn.Module, inputs: dict, layers: tuple[int, ...]):
+def _carp_core(
+    backbone: nn.Module,
+    inputs: dict,
+    layers: tuple[int, ...],
+    use_norm_layer: bool = True,
+    norm_last_layer: bool = False,
+):
+    """CARP taps with the ByteNetLM's own ``last_norm`` applied per layer.
+
+    ``sequence_models``' ``CARP`` wrapper normalizes nothing it hands back: the
+    ``last_norm`` LayerNorm (``final_ln=True`` for every released CARP checkpoint)
+    is only applied on the logits path, so each entry of ``representations`` is the
+    RAW ByteNet residual stream, the last one included. Measured per-dimension std
+    on CARP-640M: 0.63 at layer 1 to 44.2 at layer 56.
+
+    ``use_norm_layer`` applies ``last_norm`` to the intermediate taps. The LAST tap
+    is left raw by default, which is the one place this differs from the other
+    families: there the framework had already normalized it, so normalizing the rest
+    left the legacy no-suffix cache value untouched. Here it has not, so normalizing
+    tap ``num_layers`` would change that cached value (max abs diff 1.8e3 on
+    CARP-640M, std 44.2 to 0.51) and invalidate every CARP embedding written under
+    the no-suffix key. ``norm_last_layer=True`` opts into that, at the cost of those
+    caches; with the default the last tap stays on its own, much larger scale, so a
+    cross-layer probe that includes it still has to standardize per channel.
+    """
     results = backbone(inputs["tokens"], repr_layers=list(layers), logits=False)
-    return torch.stack([results["representations"][layer] for layer in layers], dim=1)
+    norm = backbone.model.last_norm
+    if not use_norm_layer or isinstance(norm, nn.Identity):
+        return torch.stack(
+            [results["representations"][layer] for layer in layers], dim=1
+        )
+
+    num_layers = len(backbone.model.embedder.layers)
+    norm_dtype = next(norm.parameters()).dtype
+    selected = []
+    for layer in layers:
+        h = results["representations"][layer]
+        if layer != num_layers or norm_last_layer:
+            h = norm(h.to(norm_dtype))
+        selected.append(h.float())
+    return torch.stack(selected, dim=1)
 
 
 def _assert_esmc_num_layers(model: ESMC, expected: int, *, model_name: str) -> None:
@@ -356,6 +483,7 @@ class BaseProtTransEmbeddingModel(BaseProteinEmbeddingModel):
         tokenizer,
         repr_layer: int | None = None,
         model_name: str = "",
+        use_norm_layer: bool = True,
     ):
         super().__init__()
         self.model = model
@@ -366,7 +494,8 @@ class BaseProtTransEmbeddingModel(BaseProteinEmbeddingModel):
         validate_repr_layer(
             self.repr_layer, num_layers, model_name=model_name or type(self).__name__
         )
-        self._set_core(_hf_core)
+        self.use_norm_layer = use_norm_layer
+        self._set_core(_hf_core, use_norm_layer=use_norm_layer)
 
     def _validate_model_name(self, model_name):
         assert self.available_models is None or model_name in self.available_models, (
@@ -409,7 +538,11 @@ class ProtBERTEmbeddingModel(BaseProtTransEmbeddingModel):
     available_models = ["prot_bert", "prot_bert_bfd"]
 
     def __init__(
-        self, model_name: str, load_weights: bool = True, repr_layer: int | None = None
+        self,
+        model_name: str,
+        load_weights: bool = True,
+        repr_layer: int | None = None,
+        use_norm_layer: bool = True,
     ):
         self._validate_model_name(model_name)
 
@@ -418,11 +551,15 @@ class ProtBERTEmbeddingModel(BaseProtTransEmbeddingModel):
             BertModel, BertTokenizer, mode_name, load_weights=load_weights
         )
 
+        # ProtBERT is post-LN: ``BertEncoder`` has no final norm module, so
+        # ``use_norm_layer`` has nothing to apply here and every tap already comes
+        # out of its block's own LayerNorm. Kept in the signature for a uniform API.
         super().__init__(
             model=model,
             tokenizer=tokenizer,
             repr_layer=repr_layer,
             model_name=model_name,
+            use_norm_layer=use_norm_layer,
         )
 
     def _post_process_embedding(self, embed, seq_len):
@@ -438,7 +575,11 @@ class ProtT5EmbeddingModel(BaseProtTransEmbeddingModel):
     ]
 
     def __init__(
-        self, model_name: str, load_weights: bool = True, repr_layer: int | None = None
+        self,
+        model_name: str,
+        load_weights: bool = True,
+        repr_layer: int | None = None,
+        use_norm_layer: bool = True,
     ):
         self._validate_model_name(model_name)
 
@@ -452,7 +593,9 @@ class ProtT5EmbeddingModel(BaseProtTransEmbeddingModel):
             tokenizer=tokenizer,
             repr_layer=repr_layer,
             model_name=model_name,
+            use_norm_layer=use_norm_layer,
         )
+        self._set_core(_prottrans_core, use_norm_layer=use_norm_layer)
 
     def _post_process_embedding(self, embed, seq_len):
         return embed[: seq_len - 1]
@@ -463,7 +606,12 @@ class ESMEmbeddingModel(BaseProteinEmbeddingModel):
     # ESM2-style models in HAIPR use "<eos>" as chain break token.
     chain_break_token: str = "<eos>"
 
-    def __init__(self, model_name: str, repr_layer: int | None = None):
+    def __init__(
+        self,
+        model_name: str,
+        repr_layer: int | None = None,
+        use_norm_layer: bool = True,
+    ):
         super().__init__()
 
         num_layers = _esm2_num_layers_from_name(model_name)
@@ -475,7 +623,8 @@ class ESMEmbeddingModel(BaseProteinEmbeddingModel):
 
         self.model.eval()
         _assert_hf_num_hidden_layers(self.model, num_layers, model_name=model_name)
-        self._set_core(_hf_core)
+        self.use_norm_layer = use_norm_layer
+        self._set_core(_hf_core, use_norm_layer=use_norm_layer)
 
     def clean(self, seq):
         if not re.match(r"^[ACDEFGHIKLMNPQRSTVWYX]+$", seq):
@@ -530,6 +679,7 @@ class SaProtEmbeddingModel(BaseProteinEmbeddingModel):
         num_layers: int,
         repr_layer: int | None = None,
         plddt_mask: bool = False,
+        use_norm_layer: bool = True,
     ):
         super().__init__()
         self.repr_layer = resolve_repr_layer(repr_layer, num_layers)
@@ -541,7 +691,8 @@ class SaProtEmbeddingModel(BaseProteinEmbeddingModel):
 
         self.model.eval()
         _assert_hf_num_hidden_layers(self.model, num_layers, model_name=model_name)
-        self._set_core(_hf_core)
+        self.use_norm_layer = use_norm_layer
+        self._set_core(_hf_core, use_norm_layer=use_norm_layer)
 
     def prepare_sequences(
         self, sequences, structures=None, chain_list=None, structure_id=None
@@ -959,8 +1110,17 @@ def _esm3_core_inputs(input) -> dict:
 
 
 def _esm3_core(
-    backbone: ESM3, inputs: dict, layers: tuple[int, ...], use_norm_layer: bool
+    backbone: ESM3, inputs: dict, layers: tuple[int, ...], use_norm_layer: bool = True
 ):
+    """ESM3 taps with ``transformer.norm`` applied to every requested layer.
+
+    Same situation as ESMC: ``esm``'s ``TransformerStack`` returns
+    ``(self.norm(x), x, hidden_states, ...)``, so every entry of ``hidden_states``
+    is the RAW residual stream (measured per-dimension std on esm3-sm-open-v1: 11.4
+    at layer 1 to 18.0 at layer 48 raw). ``use_norm_layer`` now applies ``norm`` to
+    all taps instead of only the last; the last tap was already normalized here, so
+    its value, and the legacy no-suffix cache written from it, does not move.
+    """
     device = inputs["sequence_tokens"].device
     # ESM3 is often bfloat16; autocast avoids Float/BFloat16 mismatch. Entered here
     # (not by the caller) because autocast state is thread-local per DataParallel replica.
@@ -972,12 +1132,10 @@ def _esm3_core(
         hidden_states = ESM3EmbeddingModel._esm3_transformer_hidden_states(
             backbone, inputs
         )
-    num_layers = len(hidden_states)
-
     selected = []
     for layer in layers:
         embeddings = _esm3_hidden_at_layer(hidden_states, layer)
-        if use_norm_layer and layer == num_layers:
+        if use_norm_layer:
             embeddings = backbone.transformer.norm(embeddings)
         selected.append(embeddings.float())
     return torch.stack(selected, dim=1)
@@ -1046,7 +1204,25 @@ class CarpEmbeddingModel(BaseProteinEmbeddingModel):
     # and cache keys canonicalize back to "|" before hashing, so they do not move.
     chain_break_token: str = GAP
 
-    def __init__(self, model_name: str, repr_layer: int | None = None):
+    # NOTE: ``norm_last_layer`` defaults to True here, unlike every other family.
+    # CARP is the only model whose wrapper normalizes NOTHING: ``last_norm`` exists
+    # but sits on the logits path, so representations[k] is raw for every k, the
+    # last included. Leaving the last tap raw would put one raw point (std ~44) in a
+    # series of normalized ones (std ~0.5) and reintroduce exactly the cross-depth
+    # scale artifact this normalization exists to remove.
+    # CONSEQUENCE: this changes the value written under CARP's legacy no-suffix
+    # cache key (max|diff| ~1.8e3, std 44.19 -> 0.509). Any CARP embedding cached
+    # before this change is NOT comparable with one cached after it. The affected
+    # caches were archived and regenerated deliberately; if this branch is ever
+    # merged, every downstream CARP consumer inherits the new definition.
+
+    def __init__(
+        self,
+        model_name: str,
+        repr_layer: int | None = None,
+        use_norm_layer: bool = True,
+        norm_last_layer: bool = True,
+    ):
         super().__init__()
 
         self.model, self.collater = load_model_and_alphabet(model_name)
@@ -1056,7 +1232,13 @@ class CarpEmbeddingModel(BaseProteinEmbeddingModel):
         num_layers = len(self.model.model.embedder.layers)  # pyright: ignore[reportArgumentType]
         self.repr_layer = resolve_repr_layer(repr_layer, num_layers)
         validate_repr_layer(self.repr_layer, num_layers, model_name=model_name)
-        self._set_core(_carp_core)
+        self.use_norm_layer = use_norm_layer
+        # ``norm_last_layer`` changes the value cached under the legacy no-suffix
+        # key; see ``_carp_core``.
+        self.norm_last_layer = norm_last_layer
+        self._set_core(
+            _carp_core, use_norm_layer=use_norm_layer, norm_last_layer=norm_last_layer
+        )
 
     def prepare_sequences(self, sequences, structures=None):
         logger.debug(f"Sequences: {sequences}")
@@ -1386,6 +1568,14 @@ def _mpnn_core(backbone: nn.Module, inputs: dict, layers: tuple[int, ...]):
     concatenating, or a scale-sensitive probe reads mostly the layer with the larger
     gain.
 
+    This is why there is no ``use_norm_layer`` here, unlike every other core:
+    ProteinMPNN is post-LN and has no final norm module to borrow. ``EncLayer`` and
+    ``DecLayer`` both end at ``self.norm2(...)``, ``W_out`` reads the last node state
+    directly, and the model's top level holds no ``LayerNorm`` at all (children:
+    ``features, W_v, W_e, W_s, encoder_layers, decoder_layers, W_out``). So the taps
+    are already normalized, there is nothing to apply, and a ``use_norm_layer`` flag
+    here would be inert.
+
     The sequence is unmasked: the decoder gets every residue identity, the position's
     own included (a residue is its own nearest neighbour). That keeps the pass
     order-free and deterministic, which is what a representation wants and a likelihood
@@ -1439,6 +1629,7 @@ model_descriptions = [
         name="prot_t5_xl_uniref50",
         family="ProtTrans",
         embed_dim=1024,
+        num_layers=24,
         model_cls=ProtT5EmbeddingModel,
         model_kwargs=dict(model_name="prot_t5_xl_uniref50"),
     ),
