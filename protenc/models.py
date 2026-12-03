@@ -1122,8 +1122,13 @@ def _esm3_core(
     its value, and the legacy no-suffix cache written from it, does not move.
     """
     device = inputs["sequence_tokens"].device
-    # ESM3 is often bfloat16; autocast avoids Float/BFloat16 mismatch. Entered here
-    # (not by the caller) because autocast state is thread-local per DataParallel replica.
+    # The released checkpoint stores bfloat16 weights, and ``load_state_dict(assign=True)``
+    # keeps that dtype on every device. On CUDA, autocast avoids the Float/BFloat16
+    # mismatch; it is entered here (not by the caller) because autocast state is
+    # thread-local per DataParallel replica. CPU autocast does not promote the matmul in
+    # ESM3's geometric attention, so a CPU backbone runs in float32 instead.
+    if device.type == "cpu" and next(backbone.parameters()).dtype != torch.float32:
+        backbone.float()
     with (
         torch.autocast(device_type=device.type, dtype=torch.bfloat16)
         if device.type == "cuda"
